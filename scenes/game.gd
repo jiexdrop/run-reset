@@ -19,8 +19,8 @@ const CISTRONIA_MAX_GROUND_ITEMS_PER_FLOOR = 7
 @onready var camera_2d: Camera2D = $Camera2D
 
 const TILE_SIZE = 70
-const NUM_ROOMS = 12
-const MIN_ROOMS = 9
+const NUM_ROOMS = 9
+const MIN_ROOMS = 7
 const MIN_ROCKS_PER_FLOOR = 2
 const MAX_ROCKS_PER_FLOOR = 4
 const MAX_GEN_ATTEMPTS = 4
@@ -38,10 +38,10 @@ const ZOOM_SPEED      = 3.0
 
 # ── Dungeon generation tuning ───────────────────────────────────────────────
 const DIRS: Array = [Vector2i(1, 0), Vector2i(-1, 0), Vector2i(0, 1), Vector2i(0, -1)]
-const MAX_LEG          = 3   # longest single straight run (either a whole
+const MAX_LEG          = 2   # longest single straight run (either a whole
 							  # straight corridor, or one leg of a bend)
-const MAX_CORRIDOR_LEN = 5   # hard cap on total corridor length (both legs)
-const CANDIDATE_POOL   = 4   # randomly choose among this many best-scoring
+const MAX_CORRIDOR_LEN = 3   # hard cap on total corridor length (both legs)
+const CANDIDATE_POOL   = 6   # randomly choose among this many best-scoring
 							  # placements, for variety without losing compactness
 
 var _target_position: Vector2 = Vector2.ZERO
@@ -248,7 +248,105 @@ func _generate_merchant_stock() -> Array:
 	return stock
 
 
-func _build_floor_layout(rng: RandomNumberGenerator) -> Dictionary:
+## Score a candidate room placement. Lower scores are preferred.
+## Uses the active zone's generation profile to balance compactness,
+## straight vs. winding paths, branching, and path continuation.
+func _score_layout_candidate(
+	room_pos: Vector2i,
+	corridor_len: int,
+	is_bend: bool,
+	base: Vector2i,
+	last_room: Vector2i,
+	branch_counts: Dictionary,
+	centroid: Vector2,
+	profile: Dictionary,
+	rng: RandomNumberGenerator
+) -> float:
+	var dist := Vector2(room_pos).distance_to(centroid)
+	var base_degree: int = branch_counts.get(_key(base), 0)
+	var hub_weight: float = float(profile.get("hub_penalty", 3.2))
+	var length_weight: float = float(profile.get("length_weight", 1.6))
+	var recency_weight: float = float(profile.get("recency_bonus", -1.4))
+	var bend_weight: float = float(profile.get("bend_bonus", -0.6))
+
+	var hub_penalty := maxf(0.0, float(base_degree - 1)) * hub_weight
+	var recency_bonus := recency_weight if base == last_room else 0.0
+	var bend_bonus := bend_weight if is_bend else 0.0
+	var jitter := rng.randf_range(0.0, 2.2)
+	return corridor_len * length_weight + dist * 0.85 + hub_penalty + recency_bonus + bend_bonus + jitter
+
+
+## Add one short (1-corridor + 1-room) perpendicular side path off an existing
+## room, keeping 1-tile spacing. Returns true if a spur was placed.
+func _try_add_perpendicular_spur(
+	rooms: Array,
+	branch_counts: Dictionary,
+	corridor_segments: Array,
+	rng: RandomNumberGenerator
+) -> bool:
+	var candidates: Array = []
+	for base in rooms:
+		var base_key := _key(base)
+		var degree: int = branch_counts.get(base_key, 0)
+		if degree >= 3:
+			continue
+
+		# Find orthogonal directions along which `base` already connects.
+		var conn_dirs: Array = []
+		for d in DIRS:
+			if _gen_floor.has(_key(base + d)):
+				conn_dirs.append(d)
+		if conn_dirs.is_empty():
+			continue
+
+		# Collect directions perpendicular to existing connections.
+		var perp_set: Dictionary = {}
+		for cd in conn_dirs:
+			for pd in _perp_dirs(cd):
+				perp_set[pd] = true
+
+		for pdir in perp_set.keys():
+			var c: Vector2i = base + pdir
+			if not _corridor_cell_ok(c, pdir, base):
+				continue
+			var rp: Vector2i = c + pdir
+			if not _room_cell_ok(rp, _key(c), c):
+				continue
+			var score: float = float(degree) * 3.0 + (2.0 if base_key == "0,0" else 0.0) + rng.randf_range(0.0, 2.0)
+			candidates.append({
+				"base": base,
+				"room_pos": rp,
+				"cells": [c],
+				"score": score,
+			})
+
+	if candidates.is_empty():
+		return false
+
+	candidates.sort_custom(func(a, b): return a["score"] < b["score"])
+	var pick = candidates[rng.randi_range(0, mini(3, candidates.size() - 1))]
+	for c in pick["cells"]:
+		_gen_floor[_key(c)] = "corridor"
+	var rp: Vector2i = pick["room_pos"]
+	var rp_key := _key(rp)
+	var bkey := _key(pick["base"])
+	_gen_floor[rp_key] = "room"
+	branch_counts[bkey] = branch_counts.get(bkey, 0) + 1
+	branch_counts[rp_key] = 1
+	rooms.append(rp)
+	corridor_segments.append(pick["cells"])
+	return true
+
+
+func _build_floor_layout(rng: RandomNumberGenerator, profile: Dictionary = {}) -> Dictionary:
+	var num_rooms: int = int(profile.get("num_rooms", NUM_ROOMS))
+	var min_rooms: int = int(profile.get("min_rooms", MIN_ROOMS))
+	var max_leg: int = int(profile.get("max_leg", MAX_LEG))
+	var max_corridor_len: int = int(profile.get("max_corridor_len", MAX_CORRIDOR_LEN))
+	var candidate_pool: int = int(profile.get("candidate_pool", CANDIDATE_POOL))
+	var perp_spurs: int = int(profile.get("perp_spurs", 2))
+	var main_target: int = maxi(2, num_rooms - perp_spurs)
+
 	var best_floor: Dictionary = {}
 	var best_segments: Array = []
 	var best_room_count: int = 0
@@ -257,9 +355,10 @@ func _build_floor_layout(rng: RandomNumberGenerator) -> Dictionary:
 		_gen_floor = {}
 		_gen_floor["0,0"] = "room"
 		var rooms: Array = [Vector2i(0, 0)]
+		var branch_counts: Dictionary = {"0,0": 0}
 		var corridor_segments: Array = []
 
-		for _i in range(NUM_ROOMS - 1):
+		for _i in range(main_target - 1):
 			# Centroid of the current dungeon — candidates closer to it score
 			# better, which keeps growth clustered instead of sprawling.
 			var centroid := Vector2.ZERO
@@ -267,14 +366,15 @@ func _build_floor_layout(rng: RandomNumberGenerator) -> Dictionary:
 				centroid += Vector2(r)
 			centroid /= rooms.size()
 
-			var candidates: Array = []  # { room_pos, cells, score }
+			var last_room: Vector2i = rooms[rooms.size() - 1]
+			var candidates: Array = []  # { base, room_pos, cells, score }
 
 			for base in rooms:
 				# ── Straight shots in each of the 4 directions ──
 				for dir in DIRS:
 					var anchor = base
 					var cells: Array = []
-					for step in range(1, MAX_CORRIDOR_LEN + 1):
+					for step in range(1, max_corridor_len + 1):
 						var c = base + dir * step
 						if not _corridor_cell_ok(c, dir, anchor):
 							break
@@ -284,18 +384,18 @@ func _build_floor_layout(rng: RandomNumberGenerator) -> Dictionary:
 						var room_pos  = c + dir
 						var entry_key = _key(c)
 						if _room_cell_ok(room_pos, entry_key, c):
-							var dist = Vector2(room_pos).distance_to(centroid)
 							candidates.append({
+								"base":     base,
 								"room_pos": room_pos,
 								"cells":    cells.duplicate(),
-								"score":    cells.size() * 10.0 + dist,
+								"score":    _score_layout_candidate(room_pos, cells.size(), false, base, last_room, branch_counts, centroid, profile, rng),
 							})
 
 				# ── L-shaped paths: leg in dir1, 90° turn, leg in dir2 ──
 				for dir1 in DIRS:
 					var anchor1 = base
 					var cells1: Array = []
-					for len1 in range(1, MAX_LEG + 1):
+					for len1 in range(1, max_leg + 1):
 						var c1 = base + dir1 * len1
 						if not _corridor_cell_ok(c1, dir1, anchor1):
 							break
@@ -305,8 +405,8 @@ func _build_floor_layout(rng: RandomNumberGenerator) -> Dictionary:
 						for dir2 in _perp_dirs(dir1):
 							var anchor2 = c1
 							var cells2: Array = []
-							for len2 in range(1, MAX_LEG + 1):
-								if cells1.size() + len2 > MAX_CORRIDOR_LEN:
+							for len2 in range(1, max_leg + 1):
+								if cells1.size() + len2 > max_corridor_len:
 									break
 								var c2 = c1 + dir2 * len2
 								if not _corridor_cell_ok(c2, dir2, anchor2):
@@ -318,32 +418,43 @@ func _build_floor_layout(rng: RandomNumberGenerator) -> Dictionary:
 								var entry_key = _key(c2)
 								if _room_cell_ok(room_pos, entry_key, c2):
 									var all_cells = cells1 + cells2
-									var dist = Vector2(room_pos).distance_to(centroid)
 									candidates.append({
+										"base":     base,
 										"room_pos": room_pos,
 										"cells":    all_cells,
-										"score":    all_cells.size() * 10.0 + dist,
+										"score":    _score_layout_candidate(room_pos, all_cells.size(), true, base, last_room, branch_counts, centroid, profile, rng),
 									})
 
 			if candidates.is_empty():
 				break
 
 			candidates.sort_custom(func(a, b): return a["score"] < b["score"])
-			var pool_size = min(CANDIDATE_POOL, candidates.size())
+			var pool_size = min(candidate_pool, candidates.size())
 			var pick = candidates[rng.randi_range(0, pool_size - 1)]
 
 			for c in pick["cells"]:
 				_gen_floor[_key(c)] = "corridor"
-			var rp = pick["room_pos"]
-			_gen_floor[_key(rp)] = "room"
+			var rp: Vector2i = pick["room_pos"]
+			var rp_key := _key(rp)
+			var base_key := _key(pick["base"])
+			_gen_floor[rp_key] = "room"
+			branch_counts[base_key] = branch_counts.get(base_key, 0) + 1
+			branch_counts[rp_key] = 1
 			rooms.append(rp)
 			corridor_segments.append(pick["cells"])
+
+		# Add short perpendicular side paths in some places along the main path.
+		for _s in range(perp_spurs):
+			if rooms.size() >= num_rooms:
+				break
+			if not _try_add_perpendicular_spur(rooms, branch_counts, corridor_segments, rng):
+				break
 
 		if rooms.size() > best_room_count:
 			best_room_count = rooms.size()
 			best_floor = _gen_floor.duplicate()
 			best_segments = corridor_segments.duplicate()
-		if rooms.size() >= MIN_ROOMS:
+		if rooms.size() >= min_rooms:
 			break
 
 	_gen_floor = best_floor
@@ -409,7 +520,8 @@ func generate_tiles() -> void:
 	var rng = RandomNumberGenerator.new()
 	rng.randomize()
 
-	var layout := _build_floor_layout(rng)
+	var gen_profile: Dictionary = ZoneRegistry.get_gen_profile(GameState.zone)
+	var layout := _build_floor_layout(rng, gen_profile)
 	var corridor_segments: Array = layout.get("corridor_segments", [])
 	var rock_keys := _pick_rock_keys(corridor_segments, rng)
 
@@ -445,6 +557,10 @@ func generate_tiles() -> void:
 	var boss_room_key: String = ""
 	if place_boss and not boss_candidates.is_empty():
 		boss_room_key = boss_candidates[rng.randi_range(0, boss_candidates.size() - 1)]
+
+	var boss_area_dists: Dictionary = {}
+	if boss_room_key != "":
+		boss_area_dists = _compute_bfs_distances(boss_room_key)
 
 	# Ground items are zone-specific (see ZoneRegistry.get_ground_items):
 	# regular zones drop the standard survival kit, Cistronia drops only
@@ -505,6 +621,8 @@ func generate_tiles() -> void:
 			# so tile dict, badge and pickup all share the same number.
 			picked_item_count = ItemRegistry.get_ground_amount(picked_item_key)
 
+		var is_boss_area: bool = boss_room_key != "" and key != "0,0" and boss_area_dists.get(key, 99) <= 2
+
 		GameState.tiles[key] = {
 			"visible":           key == "0,0",
 			"type":              tile_type,
@@ -519,6 +637,7 @@ func generate_tiles() -> void:
 			"item_count":        picked_item_count,
 			"item_collected":    false,
 			"is_exit":           key == exit_key,
+			"is_boss_area":      is_boss_area,
 		}
 
 	# Guarantee at least one bush and one ground item when eligible tiles exist.
@@ -824,6 +943,7 @@ func _enter_next_level() -> void:
 func _spawn_tiles() -> void:
 	_spawned_tiles.clear()
 	var zone_tiles: Array = ZoneRegistry.get_tiles(GameState.zone)
+	var boss_tile_tex: Texture2D = ZoneRegistry.get_boss_tile(GameState.zone)
 
 	for key in GameState.tiles:
 		if key == "door_spawned":
@@ -839,7 +959,9 @@ func _spawn_tiles() -> void:
 		instance.grid_x     = gx
 		instance.grid_y     = gy
 		instance.visible    = GameState.tiles[key].get("visible", false)
-		if not zone_tiles.is_empty():
+		if GameState.tiles[key].get("is_boss_area", false) and boss_tile_tex != null:
+			instance.set_tile_texture(boss_tile_tex)
+		elif not zone_tiles.is_empty():
 			instance.set_tile_texture(zone_tiles[randi() % zone_tiles.size()])
 		var mob_key  = GameState.tiles[key].get("mob", "")
 		var mob_dead = GameState.tiles[key].get("mob_dead", false)
