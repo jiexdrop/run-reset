@@ -82,7 +82,7 @@ func _build_registry() -> void:
 	# ── Cactus ─────────────────────────────────────────────────────────────────
 	var thorn         = MobAttackData.new()
 	thorn.attack_name = "Thorn Jab"
-	thorn.damage      = 2
+	thorn.damage      = 1
 	thorn.effect      = MobAttackData.Effect.NONE
 
 	var cactus        = MobDef.new()
@@ -90,6 +90,7 @@ func _build_registry() -> void:
 	cactus.sprite     = "cactus"
 	cactus.max_hp     = 7
 	cactus.xp_reward  = 2
+	cactus.thorns_damage = 1
 	cactus.attacks    = [thorn] as Array[MobAttackData]
 	cactus.loot_table = [
 		{ "item_key": "health_potion", "chance": 0.32, "min": 1, "max": 1 },

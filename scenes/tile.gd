@@ -40,12 +40,13 @@ func reveal() -> void:
 	SaveManager.save()
 	_play_discover_sound()
 
-	# A tile with a live mob is approached, not entered: the marker stays put
-	# and combat starts as usual. Free tiles (empty or mob already dead) are
-	# stepped onto.
+	# A tile with a live mob or unbroken rock is approached, not entered:
+	# the marker stays put. Free tiles (empty or cleared) are stepped onto.
 	var live_mob := _mob_key != "" and not _mob_dead
+	var tdata: Dictionary = GameState.tiles.get(key, {})
+	var blocked_by_rock := bool(tdata.get("has_rock", false)) and not bool(tdata.get("rock_broken", false))
 	var game = get_tree().get_first_node_in_group("game")
-	if game and not live_mob:
+	if game and not live_mob and not blocked_by_rock:
 		game.set_player_tile(key)
 	if game:
 		game.center_camera_on_revealed()   # camera, player marker, edge dots
@@ -53,13 +54,16 @@ func reveal() -> void:
 		game.on_tile_revealed(key)
 	_refresh_mob_indicator()  # show indicator now that tile is visible
 
+	var combat_ui = get_tree().get_first_node_in_group("combat_ui")
+	if blocked_by_rock and combat_ui and combat_ui.has_method("log_message"):
+		combat_ui.log_message("A rock blocks the path! Click it to break (1 energy, or 1 HP if out of energy).")
+
 	# If this tile has a live mob, add it to combat automatically.
 	if live_mob:
 		_trigger_combat()
 
 	# Moving/discovering a tile gives every currently active enemy a chance
 	# to attack, in sequence — not just the mob on the tile you revealed.
-	var combat_ui = get_tree().get_first_node_in_group("combat_ui")
 	if combat_ui and combat_ui.has_method("on_player_moved"):
 		combat_ui.on_player_moved()
 

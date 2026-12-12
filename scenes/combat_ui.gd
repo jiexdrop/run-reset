@@ -158,6 +158,39 @@ func is_in_combat() -> bool:
 	return not _active_mob_ids.is_empty()
 
 
+## Pays the cost to break a rock: 1 energy, or 1 HP when out of energy.
+## Returns true if the rock breaks (including when Talisman of Last Resort
+## saves the player from a lethal 1 HP cost), or false if blocked/fatal.
+func spend_rock_break_cost() -> bool:
+	if not can_player_act():
+		return false
+
+	var p: Dictionary = GameState.player
+	if int(p.get("energy", 0)) >= 1:
+		p["energy"] = int(p.get("energy", 0)) - 1
+		GameState.player = p
+		GameState.mark_dirty()
+		SaveManager.save()
+		refresh_stats()
+		_log("You break the rock (-1 energy).")
+		return true
+
+	p["hp"] = max(0, int(p.get("hp", 0)) - 1)
+	GameState.player = p
+	GameState.mark_dirty()
+	SaveManager.save()
+	refresh_stats()
+	_play_hurt_sound()
+	_log("No energy left — you smash the rock by hand (-1 HP)!")
+
+	if int(p.get("hp", 0)) <= 0:
+		_on_player_died()
+		if int(GameState.player.get("hp", 0)) <= 0:
+			return false
+
+	return true
+
+
 ## The ONLY place that writes turn_label.text (and its combat-state hint).
 func _update_turn_label() -> void:
 	var in_combat := not _active_mob_ids.is_empty()
@@ -992,11 +1025,16 @@ func _do_player_attack(mob_id: int, atk_override: Dictionary = {}) -> void:
 	GameState.mark_dirty()
 	SaveManager.save()
 
-	# Striking a self-destruct mob (e.g. Kaze Shroom) with a melee attack
-	# makes it explode immediately, damaging the unshielded attacker.
-	# Ranged attacks (bows, bombs) and spells just damage it normally.
+	# Striking a thorny mob (e.g. Cactus) or a self-destruct mob (e.g. Kaze
+	# Shroom) with a melee attack triggers its retaliation. Ranged attacks
+	# (bows, shurikens, bombs) and spells do not trigger melee retaliation.
 	mob = GameState.monsters[mob_id]
 	if _get_attack_category(atk) == "melee":
+		var thorn_def = MobRegistry.get_def(mob.get("mob_key", ""))
+		if thorn_def and thorn_def.thorns_damage > 0:
+			_apply_thorns_damage(mob_id, thorn_def.thorns_damage)
+			if int(GameState.player.get("hp", 0)) <= 0:
+				return
 		var retaliation := _get_retaliatory_attack(mob)
 		if not retaliation.is_empty():
 			_apply_retaliatory_explosion(mob_id, retaliation)
@@ -1539,6 +1577,25 @@ func _do_mob_turn(mob_id: int) -> void:
 	# resolving through the normal telegraph-and-shield attack flow.
 	if is_self_destruct:
 		await _self_destruct_mob(mob_id)
+
+## Reflects melee damage from a thorny mob (e.g. Cactus) back onto the player.
+func _apply_thorns_damage(mob_id: int, thorns_damage: int) -> void:
+	if mob_id >= GameState.monsters.size() or thorns_damage <= 0:
+		return
+	var mob_name: String = GameState.monsters[mob_id].get("name", "Mob")
+	var p: Dictionary = GameState.player
+	var hp_before: int = int(p.get("hp", 0))
+	p["hp"] = max(0, hp_before - thorns_damage)
+	GameState.player = p
+	GameState.mark_dirty()
+	SaveManager.save()
+	refresh_stats()
+	if int(p.get("hp", 0)) < hp_before:
+		_play_hurt_sound()
+	_log("%s's thorns damage you for %d!" % [mob_name, thorns_damage])
+	if int(p.get("hp", 0)) <= 0:
+		_on_player_died()
+
 
 ## Returns the self-destruct attack (e.g. Kaze Shroom's Explode) carried by
 ## a runtime mob dict, or {} if it has none. Used for retaliatory explosions

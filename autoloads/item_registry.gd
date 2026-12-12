@@ -164,7 +164,7 @@ var _items: Dictionary = {
 		"max_stack": 8,
 		"type": "spell",
 		"damage": 5,
-		"energy_cost": 0,
+		"energy_cost": 2,
 		"attack_type": "bomb_throw",
 		"element": "physical",
 	},

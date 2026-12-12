@@ -3,6 +3,7 @@ extends Node2D
 const TILE = preload("uid://ceosbosrytods")
 const BUSH = preload("res://scenes/bush.tscn")
 const GROUND_ITEM = preload("res://scenes/ground_item.tscn")
+const ROCK = preload("res://scenes/rock.tscn")
 const MOB_HINT_TEX = preload("res://assets/ui/mob_indicator.png")
 const MERCHANT_TEX = preload("res://assets/characters/merchant.png")
 const ShopUIClass = preload("res://scenes/shop_ui.gd")
@@ -19,6 +20,10 @@ const CISTRONIA_MAX_GROUND_ITEMS_PER_FLOOR = 7
 
 const TILE_SIZE = 70
 const NUM_ROOMS = 12
+const MIN_ROOMS = 9
+const MIN_ROCKS_PER_FLOOR = 2
+const MAX_ROCKS_PER_FLOOR = 4
+const MAX_GEN_ATTEMPTS = 4
 # Mob density ramps up with the floor number (GameState.level):
 # floor 1 = 0.35, floor 2 = 0.45, floor 3 = 0.55, floor 4+ = 0.6 (old value).
 const MOB_SPAWN_CHANCE_START = 0.35
@@ -187,6 +192,8 @@ func _generate_merchant_floor() -> void:
 			"mob_dead": false,
 			"has_bush": false,
 			"bush_harvested": false,
+			"has_rock": false,
+			"rock_broken": false,
 			"has_ground_item": false,
 			"item_key": "",
 			"item_count": 0,
@@ -241,98 +248,170 @@ func _generate_merchant_stock() -> Array:
 	return stock
 
 
+func _build_floor_layout(rng: RandomNumberGenerator) -> Dictionary:
+	var best_floor: Dictionary = {}
+	var best_segments: Array = []
+	var best_room_count: int = 0
+
+	for _attempt in range(MAX_GEN_ATTEMPTS):
+		_gen_floor = {}
+		_gen_floor["0,0"] = "room"
+		var rooms: Array = [Vector2i(0, 0)]
+		var corridor_segments: Array = []
+
+		for _i in range(NUM_ROOMS - 1):
+			# Centroid of the current dungeon — candidates closer to it score
+			# better, which keeps growth clustered instead of sprawling.
+			var centroid := Vector2.ZERO
+			for r in rooms:
+				centroid += Vector2(r)
+			centroid /= rooms.size()
+
+			var candidates: Array = []  # { room_pos, cells, score }
+
+			for base in rooms:
+				# ── Straight shots in each of the 4 directions ──
+				for dir in DIRS:
+					var anchor = base
+					var cells: Array = []
+					for step in range(1, MAX_CORRIDOR_LEN + 1):
+						var c = base + dir * step
+						if not _corridor_cell_ok(c, dir, anchor):
+							break
+						cells.append(c)
+						anchor = c
+
+						var room_pos  = c + dir
+						var entry_key = _key(c)
+						if _room_cell_ok(room_pos, entry_key, c):
+							var dist = Vector2(room_pos).distance_to(centroid)
+							candidates.append({
+								"room_pos": room_pos,
+								"cells":    cells.duplicate(),
+								"score":    cells.size() * 10.0 + dist,
+							})
+
+				# ── L-shaped paths: leg in dir1, 90° turn, leg in dir2 ──
+				for dir1 in DIRS:
+					var anchor1 = base
+					var cells1: Array = []
+					for len1 in range(1, MAX_LEG + 1):
+						var c1 = base + dir1 * len1
+						if not _corridor_cell_ok(c1, dir1, anchor1):
+							break
+						cells1.append(c1)
+						anchor1 = c1
+
+						for dir2 in _perp_dirs(dir1):
+							var anchor2 = c1
+							var cells2: Array = []
+							for len2 in range(1, MAX_LEG + 1):
+								if cells1.size() + len2 > MAX_CORRIDOR_LEN:
+									break
+								var c2 = c1 + dir2 * len2
+								if not _corridor_cell_ok(c2, dir2, anchor2):
+									break
+								cells2.append(c2)
+								anchor2 = c2
+
+								var room_pos  = c2 + dir2
+								var entry_key = _key(c2)
+								if _room_cell_ok(room_pos, entry_key, c2):
+									var all_cells = cells1 + cells2
+									var dist = Vector2(room_pos).distance_to(centroid)
+									candidates.append({
+										"room_pos": room_pos,
+										"cells":    all_cells,
+										"score":    all_cells.size() * 10.0 + dist,
+									})
+
+			if candidates.is_empty():
+				break
+
+			candidates.sort_custom(func(a, b): return a["score"] < b["score"])
+			var pool_size = min(CANDIDATE_POOL, candidates.size())
+			var pick = candidates[rng.randi_range(0, pool_size - 1)]
+
+			for c in pick["cells"]:
+				_gen_floor[_key(c)] = "corridor"
+			var rp = pick["room_pos"]
+			_gen_floor[_key(rp)] = "room"
+			rooms.append(rp)
+			corridor_segments.append(pick["cells"])
+
+		if rooms.size() > best_room_count:
+			best_room_count = rooms.size()
+			best_floor = _gen_floor.duplicate()
+			best_segments = corridor_segments.duplicate()
+		if rooms.size() >= MIN_ROOMS:
+			break
+
+	_gen_floor = best_floor
+	return {"corridor_segments": best_segments}
+
+
+func _compute_bfs_distances(start_key: String) -> Dictionary:
+	var dists: Dictionary = {}
+	if not _gen_floor.has(start_key):
+		return dists
+	var queue: Array = [start_key]
+	dists[start_key] = 0
+	var head := 0
+	while head < queue.size():
+		var cur: String = queue[head]
+		head += 1
+		var parts = cur.split(",")
+		var pos := Vector2i(parts[0].to_int(), parts[1].to_int())
+		var next_d: int = dists[cur] + 1
+		for d in DIRS:
+			var nk := _key(pos + d)
+			if _gen_floor.has(nk) and not dists.has(nk):
+				dists[nk] = next_d
+				queue.append(nk)
+	return dists
+
+
+func _pick_rock_keys(corridor_segments: Array, rng: RandomNumberGenerator) -> Dictionary:
+	var rock_keys: Dictionary = {}
+	if corridor_segments.is_empty():
+		return rock_keys
+
+	var eligible_segments: Array = []
+	for seg in corridor_segments:
+		if seg is Array and not seg.is_empty():
+			eligible_segments.append(seg)
+	if eligible_segments.is_empty():
+		return rock_keys
+
+	# Shuffle segments so rocks are distributed across different branches.
+	for i in range(eligible_segments.size() - 1, 0, -1):
+		var j := rng.randi_range(0, i)
+		var tmp = eligible_segments[i]
+		eligible_segments[i] = eligible_segments[j]
+		eligible_segments[j] = tmp
+
+	var target_rocks := mini(eligible_segments.size(), rng.randi_range(MIN_ROCKS_PER_FLOOR, MAX_ROCKS_PER_FLOOR))
+	for i in range(target_rocks):
+		var seg: Array = eligible_segments[i]
+		var mid_idx: int = seg.size() / 2
+		var rk := _key(seg[mid_idx])
+		if rk != "0,0":
+			rock_keys[rk] = true
+
+	return rock_keys
+
+
 func generate_tiles() -> void:
 	if is_merchant_floor():
 		_generate_merchant_floor()
 		return
 
-	_gen_floor = {}
-
 	var rng = RandomNumberGenerator.new()
 	rng.randomize()
 
-	_gen_floor["0,0"] = "room"
-	var rooms: Array = [Vector2i(0, 0)]
-
-	for _i in range(NUM_ROOMS - 1):
-		# Centroid of the current dungeon — candidates closer to it score
-		# better, which keeps growth clustered instead of sprawling.
-		var centroid := Vector2.ZERO
-		for r in rooms:
-			centroid += Vector2(r)
-		centroid /= rooms.size()
-
-		var candidates: Array = []  # { room_pos, cells, score }
-
-		for base in rooms:
-			# ── Straight shots in each of the 4 directions ──
-			for dir in DIRS:
-				var anchor = base
-				var cells: Array = []
-				for step in range(1, MAX_CORRIDOR_LEN + 1):
-					var c = base + dir * step
-					if not _corridor_cell_ok(c, dir, anchor):
-						break
-					cells.append(c)
-					anchor = c
-
-					var room_pos  = c + dir
-					var entry_key = _key(c)
-					if _room_cell_ok(room_pos, entry_key, c):
-						var dist = Vector2(room_pos).distance_to(centroid)
-						candidates.append({
-							"room_pos": room_pos,
-							"cells":    cells.duplicate(),
-							"score":    cells.size() * 10.0 + dist,
-						})
-
-			# ── L-shaped paths: leg in dir1, 90° turn, leg in dir2 ──
-			for dir1 in DIRS:
-				var anchor1 = base
-				var cells1: Array = []
-				for len1 in range(1, MAX_LEG + 1):
-					var c1 = base + dir1 * len1
-					if not _corridor_cell_ok(c1, dir1, anchor1):
-						break
-					cells1.append(c1)
-					anchor1 = c1
-
-					for dir2 in _perp_dirs(dir1):
-						var anchor2 = c1
-						var cells2: Array = []
-						for len2 in range(1, MAX_LEG + 1):
-							if cells1.size() + len2 > MAX_CORRIDOR_LEN:
-								break
-							var c2 = c1 + dir2 * len2
-							if not _corridor_cell_ok(c2, dir2, anchor2):
-								break
-							cells2.append(c2)
-							anchor2 = c2
-
-							var room_pos  = c2 + dir2
-							var entry_key = _key(c2)
-							if _room_cell_ok(room_pos, entry_key, c2):
-								var all_cells = cells1 + cells2
-								var dist = Vector2(room_pos).distance_to(centroid)
-								candidates.append({
-									"room_pos": room_pos,
-									"cells":    all_cells,
-									"score":    all_cells.size() * 10.0 + dist,
-								})
-
-		if candidates.is_empty():
-			print("[gen] could not place room ", _i + 1, " — skipping")
-			continue
-
-		candidates.sort_custom(func(a, b): return a["score"] < b["score"])
-		var pool_size = min(CANDIDATE_POOL, candidates.size())
-		var pick = candidates[rng.randi_range(0, pool_size - 1)]
-
-		for c in pick["cells"]:
-			_gen_floor[_key(c)] = "corridor"
-		var rp = pick["room_pos"]
-		_gen_floor[_key(rp)] = "room"
-		rooms.append(rp)
+	var layout := _build_floor_layout(rng)
+	var corridor_segments: Array = layout.get("corridor_segments", [])
+	var rock_keys := _pick_rock_keys(corridor_segments, rng)
 
 	# Populate GameState.
 	var pool = MobRegistry.get_pool(GameState.zone)
@@ -340,15 +419,20 @@ func generate_tiles() -> void:
 	var boss_key: String = ZoneRegistry.get_boss(GameState.zone)
 	var place_boss: bool = (GameState.zone_stage == ZONE_CYCLE_LENGTH) and boss_key != ""
 
-	# Exit tile: the room farthest from the start (never "0,0").
+	# Exit tile: the deepest room by BFS step distance from "0,0"
+	# (breaking ties by Euclidean distance), never "0,0".
+	var bfs_dists := _compute_bfs_distances("0,0")
 	var exit_key: String = ""
+	var best_exit_steps := -1
 	var best_exit_dist := -1.0
 	for key in _gen_floor:
 		if key == "0,0" or _gen_floor[key] != "room":
 			continue
+		var steps: int = bfs_dists.get(key, 0)
 		var p = key.split(",")
 		var d := Vector2(p[0].to_int(), p[1].to_int()).length()
-		if d > best_exit_dist:
+		if steps > best_exit_steps or (steps == best_exit_steps and d > best_exit_dist):
+			best_exit_steps = steps
 			best_exit_dist = d
 			exit_key = key
 
@@ -374,29 +458,40 @@ func generate_tiles() -> void:
 	var ground_item_chance: float = CISTRONIA_GROUND_ITEM_SPAWN_CHANCE if is_cistronia else GROUND_ITEM_SPAWN_CHANCE
 	var max_ground_items: int = CISTRONIA_MAX_GROUND_ITEMS_PER_FLOOR if is_cistronia else MAX_GROUND_ITEMS_PER_FLOOR
 	var ground_items_placed := 0
+	var bushes_placed := 0
+	var bush_fallback_keys: Array = []
+	var item_fallback_keys: Array = []
+
 	for key in _gen_floor:
 		var tile_type = _gen_floor[key]
+		var has_rock: bool = rock_keys.has(key) and key != "0,0" and key != exit_key
 		var mob_key: String = ""
 
 		if key == boss_room_key:
 			mob_key = boss_key
-		elif tile_type == "room" and key != "0,0" and key != exit_key and not pool.is_empty():
-			if randf() < mob_spawn_chance:
-				mob_key = pool[randi() % pool.size()]
+		elif tile_type == "room" and key != "0,0" and key != exit_key and not has_rock and not pool.is_empty():
+			if rng.randf() < mob_spawn_chance:
+				mob_key = pool[rng.randi() % pool.size()]
 
 		var has_bush: bool = false
 		var has_ground_item: bool = false
-		if tile_type == "room" and key != "0,0" and key != exit_key and mob_key == "":
+		if tile_type == "room" and key != "0,0" and key != exit_key and mob_key == "" and not has_rock:
 			has_bush = rng.randf() < BUSH_SPAWN_CHANCE
+			if has_bush:
+				bushes_placed += 1
+			else:
+				bush_fallback_keys.append(key)
 
 		# In Cistronia, lemons also sprout along corridors so the floor is
 		# never starved of them (corridors never hold mobs or bushes).
-		var ground_item_eligible: bool = key != "0,0" and key != exit_key and mob_key == "" and not has_bush \
+		var ground_item_eligible: bool = key != "0,0" and key != exit_key and mob_key == "" and not has_bush and not has_rock \
 				and (tile_type == "room" or (is_cistronia and tile_type == "corridor"))
 		if ground_item_eligible and ground_items_placed < max_ground_items:
 			has_ground_item = rng.randf() < ground_item_chance
 			if has_ground_item:
 				ground_items_placed += 1
+			else:
+				item_fallback_keys.append(key)
 
 		var picked_item_key := ""
 		var picked_item_count := 1
@@ -411,18 +506,40 @@ func generate_tiles() -> void:
 			picked_item_count = ItemRegistry.get_ground_amount(picked_item_key)
 
 		GameState.tiles[key] = {
-			"visible":        key == "0,0",
-			"type":           tile_type,
-			"mob":            mob_key,
-			"mob_dead":       false,
-			"has_bush":       has_bush,
-			"bush_harvested": false,
+			"visible":           key == "0,0",
+			"type":              tile_type,
+			"mob":               mob_key,
+			"mob_dead":          false,
+			"has_bush":          has_bush,
+			"bush_harvested":    false,
+			"has_rock":          has_rock,
+			"rock_broken":       false,
 			"has_ground_item":   has_ground_item,
 			"item_key":          picked_item_key,
 			"item_count":        picked_item_count,
 			"item_collected":    false,
 			"is_exit":           key == exit_key,
 		}
+
+	# Guarantee at least one bush and one ground item when eligible tiles exist.
+	if bushes_placed == 0 and not bush_fallback_keys.is_empty():
+		var bkey: String = bush_fallback_keys[rng.randi_range(0, bush_fallback_keys.size() - 1)]
+		if not GameState.tiles[bkey].get("has_ground_item", false):
+			GameState.tiles[bkey]["has_bush"] = true
+
+	if ground_items_placed == 0 and not ground_item_pool.is_empty() and not item_fallback_keys.is_empty():
+		var candidates_for_item: Array = []
+		for ikey in item_fallback_keys:
+			if not GameState.tiles[ikey].get("has_bush", false):
+				candidates_for_item.append(ikey)
+		if not candidates_for_item.is_empty():
+			var ikey: String = candidates_for_item[rng.randi_range(0, candidates_for_item.size() - 1)]
+			var picked_key := str(ground_item_pool[rng.randi_range(0, ground_item_pool.size() - 1)])
+			if picked_key == "bow" and InventoryState.has_item("bow"):
+				picked_key = "arrow"
+			GameState.tiles[ikey]["has_ground_item"] = true
+			GameState.tiles[ikey]["item_key"] = picked_key
+			GameState.tiles[ikey]["item_count"] = ItemRegistry.get_ground_amount(picked_key)
 
 	_spawn_tiles()
 
@@ -734,6 +851,11 @@ func _spawn_tiles() -> void:
 			_spawn_bush(key, gx, gy,
 				GameState.tiles[key].get("visible", false),
 				GameState.tiles[key].get("bush_harvested", false))
+
+		if GameState.tiles[key].get("has_rock", false) and not GameState.tiles[key].get("rock_broken", false):
+			_spawn_rock(key, gx, gy,
+				GameState.tiles[key].get("visible", false),
+				GameState.tiles[key].get("rock_broken", false))
 				
 		if GameState.tiles[key].get("has_ground_item", false):
 			_spawn_ground_item(key, gx, gy,
@@ -774,6 +896,30 @@ func _spawn_bush(tile_key: String, gx: int, gy: int, tile_visible: bool, harvest
 
 	tile_node.visibility_changed.connect(func():
 		bush.visible = tile_node.visible
+	)
+
+
+func _spawn_rock(tile_key: String, gx: int, gy: int, tile_visible: bool, broken: bool) -> void:
+	if broken:
+		return
+	var tile_node: Node2D = null
+	for t in _spawned_tiles:
+		if t.grid_x == gx and t.grid_y == gy:
+			tile_node = t
+			break
+	if tile_node == null:
+		return
+
+	var rock: Rock = ROCK.instantiate()
+	rock.z_index  = 5
+	rock.position = Vector2(0, 0)
+	rock.visible  = tile_visible
+	tile_node.add_child(rock)
+	rock.setup(tile_key, broken)
+
+	tile_node.visibility_changed.connect(func():
+		if is_instance_valid(rock):
+			rock.visible = tile_node.visible
 	)
 
 
@@ -894,6 +1040,8 @@ func on_tile_clicked(key: String) -> void:
 	var mob_key: String = tdata.get("mob", "")
 	if mob_key != "" and not tdata.get("mob_dead", false):
 		return   # occupied — you never stand on a live mob
+	if tdata.get("has_rock", false) and not tdata.get("rock_broken", false):
+		return   # blocked — break the rock first
 	if tdata.get("has_merchant", false):
 		open_shop()
 		return
@@ -964,10 +1112,11 @@ func _update_player_marker() -> void:
 	var tdata: Dictionary = GameState.tiles[key]
 	_player_marker.position = Vector2(parts[0].to_int(), parts[1].to_int()) * TILE_SIZE
 
-	# Never drawn on a tile a live mob holds (also covers older saves that
-	# still recorded the marker on an occupied tile).
+	# Never drawn on a tile a live mob or unbroken rock holds (also covers
+	# older saves that still recorded the marker on an occupied tile).
 	var mob_key: String = tdata.get("mob", "")
-	var occupied: bool = mob_key != "" and not tdata.get("mob_dead", false)
+	var blocked_by_rock: bool = tdata.get("has_rock", false) and not tdata.get("rock_broken", false)
+	var occupied: bool = (mob_key != "" and not tdata.get("mob_dead", false)) or blocked_by_rock
 	_player_marker.visible = tdata.get("visible", false) and not occupied
 
 
@@ -1041,9 +1190,12 @@ func update_edge_dots() -> void:
 				var gy = parts[1].to_int()
 				for d in DIRS:
 					var nk = _key(Vector2i(gx, gy) + d)
-					if GameState.tiles.has(nk) and GameState.tiles[nk].get("visible", false):
-						should_show = true
-						break
+					if GameState.tiles.has(nk):
+						var ntile: Dictionary = GameState.tiles[nk]
+						var nrock: bool = ntile.get("has_rock", false) and not ntile.get("rock_broken", false)
+						if ntile.get("visible", false) and not nrock:
+							should_show = true
+							break
 
 		if should_show:
 			if not _edge_dots.has(key):

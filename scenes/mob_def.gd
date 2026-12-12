@@ -20,6 +20,9 @@ class_name MobDef
 @export var loot_table: Array[Dictionary]    = []
 @export var resistances: Dictionary          = {} 
 @export var burrows:    bool                 = false
+## Damage reflected back to the attacker when struck by a melee attack.
+## Ranged attacks and spells do not trigger thorns.
+@export var thorns_damage: int               = 0
 
 ## Optional two-phase armor (used by the Raptor Skeleton boss).
 ## When phase_split_hp >= 0, the fight is split by current HP:
